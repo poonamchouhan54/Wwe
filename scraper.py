@@ -20,31 +20,6 @@ def get_html_sync(url: str) -> str:
     return r.text
 
 
-def is_actual_live_post(html: str) -> bool:
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.select("script, style, nav, footer, header, aside, .sidebar, #sidebar"):
-        tag.decompose()
-    main = soup.select_one("article") or soup.select_one(".entry-content") or soup.select_one("#main") or soup.body
-    text = (main.get_text(" ", strip=True) if main else soup.get_text(" ", strip=True)).lower()
-
-    has_live_ui = (
-        "livestream 1" in text
-        or "watch live streaming" in text
-        or "live now" in text
-    )
-    has_replay_ui = (
-        "part 1" in text
-        or "full show" in text
-        or "tophd" in text
-        or "dailymotion" in text
-        or "ok video" in text
-    )
-
-    if has_replay_ui and "live now" not in text:
-        return False
-    return has_live_ui
-
-
 def extract_logo(html: str, base_url: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for sel in (".entry-content img", ".post img", ".thumb img", "meta[property='og:image']", "img"):
@@ -56,19 +31,6 @@ def extract_logo(html: str, base_url: str) -> str:
             if val and not val.startswith("data:"):
                 return urljoin(base_url, val.strip())
     return ""
-
-
-async def check_post_worker(post: dict):
-    try:
-        html = await asyncio.wait_for(asyncio.to_thread(get_html_sync, post["url"]), timeout=8)
-        if not is_actual_live_post(html):
-            return None
-        return {
-            **post,
-            "logo": extract_logo(html, post["url"]) or post.get("logo", ""),
-        }
-    except Exception:
-        return None
 
 
 def check_m3u8_sync(item: dict) -> bool:
@@ -154,9 +116,8 @@ async def click_ads_and_play(target_page, captured: list):
                 continue
 
 
-async def _capture_from_post(context, post: dict):
+async def _process_post(context, post: dict):
     post_url = post["url"]
-    logo = post.get("logo", "")
     page = await context.new_page()
     captured = []
 
@@ -169,7 +130,7 @@ async def _capture_from_post(context, post: dict):
                     "origin": req.headers.get("origin") or f"{urlparse(post_url).scheme}://{urlparse(post_url).netloc}",
                     "user_agent": req.headers.get("user-agent") or UA,
                 })
-                print(f"    [CAPTURED] {req.url}")
+                print(f"    [SNIFFED] {req.url}")
         p_obj.on("request", on_req)
 
     attach(page)
@@ -177,19 +138,30 @@ async def _capture_from_post(context, post: dict):
 
     try:
         await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=9000)
-        await page.wait_for_timeout(700)
+        await page.wait_for_timeout(800)
 
-        ls1_loc = page.locator("a").filter(has_text=re.compile(r"livestream\s*1", re.I))
+        body_text = (await page.inner_text("body")).lower()
+        ls1_loc = page.locator("a, button").filter(has_text=re.compile(r"livestream\s*1", re.I))
         cnt = await ls1_loc.count()
-        print(f"  -> Livestream 1 links: {cnt}")
 
-        for i in range(min(cnt, 3)):
+        if cnt == 0 and "watch live streaming" not in body_text and "live now" not in body_text:
+            return None
+
+        logo = post.get("logo") or extract_logo(await page.content(), post_url)
+        print(f"[LIVE] {post['title']} (Livestream 1 buttons: {cnt})")
+
+        targets = [ls1_loc.nth(i) for i in range(min(cnt, 3))]
+        if not targets:
+            fallback_a = page.locator("a[href*='watch.php'], a[href*='sawlive'], a[href*='embed']")
+            f_cnt = await fallback_a.count()
+            targets = [fallback_a.nth(i) for i in range(min(f_cnt, 2))]
+
+        for btn in targets:
             for item in reversed(captured):
                 if await is_m3u8_working(item):
                     item["logo"] = logo
                     return item
 
-            btn = ls1_loc.nth(i)
             try:
                 async with context.expect_page(timeout=1200) as pop_info:
                     await btn.click(timeout=800)
@@ -227,9 +199,9 @@ async def _capture_from_post(context, post: dict):
             pass
 
 
-async def capture_post_capped(context, post: dict):
+async def process_post_capped(context, post: dict):
     try:
-        return await asyncio.wait_for(_capture_from_post(context, post), timeout=25)
+        return await asyncio.wait_for(_process_post(context, post), timeout=20)
     except Exception:
         return None
 
@@ -271,26 +243,16 @@ async def run():
                             break
                 posts.append({"title": title, "url": u, "logo": logo})
 
-    print(f"[2] Checking {len(posts)} posts in parallel...")
-    checked = await asyncio.gather(*(check_post_worker(p) for p in posts))
-    live_posts = [c for c in checked if c is not None]
-    print(f"[3] Live posts matched: {len(live_posts)}")
-
-    if not live_posts:
-        write_m3u([])
-        print(f"[DONE] No live posts. Empty {OUT_FILE} written.")
-        return
-
+    print(f"[2] Checking {len(posts)} posts...")
     playlist = []
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
         ctx = await browser.new_context(user_agent=UA, ignore_https_errors=True)
         try:
-            for lp in live_posts:
-                print(f"[LIVE] {lp['title']}")
-                picked = await capture_post_capped(ctx, lp)
+            for post in posts:
+                picked = await process_post_capped(ctx, post)
                 if picked:
-                    playlist.append({"title": lp["title"], "stream": picked})
+                    playlist.append({"title": post["title"], "stream": picked})
         finally:
             try:
                 await asyncio.wait_for(browser.close(), timeout=5)
@@ -303,6 +265,6 @@ async def run():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(asyncio.wait_for(run(), timeout=120))
+        asyncio.run(asyncio.wait_for(run(), timeout=150))
     except asyncio.TimeoutError:
         print("[EXIT] Finished within cap.")
