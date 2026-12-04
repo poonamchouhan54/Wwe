@@ -16,7 +16,6 @@ UA = (
 def is_live_page(html: str) -> bool:
     text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True).lower()
     hlow = html.lower()
-
     has_live = (
         "live now" in text
         or "watch live streaming" in text
@@ -35,7 +34,6 @@ def is_live_page(html: str) -> bool:
 def extract_stream_links(html: str, base_url: str) -> list[str]:
     links = []
     soup = BeautifulSoup(html, "html.parser")
-
     for tag in soup.find_all(["a", "iframe", "source"]):
         for attr in ("href", "src", "data-src"):
             val = tag.get(attr)
@@ -67,9 +65,8 @@ def is_m3u8_working(item: dict) -> bool:
     }
     if item.get("origin"):
         headers["Origin"] = item["origin"]
-
     try:
-        r = requests.get(item["url"], headers=headers, timeout=12)
+        r = requests.get(item["url"], headers=headers, timeout=8)
         if r.status_code != 200:
             return False
         body = r.text.strip()
@@ -78,16 +75,12 @@ def is_m3u8_working(item: dict) -> bool:
         return False
 
 
-async def play_from_post_page(context, post_url: str):
-    """
-    Open the live post page itself, find stream/embed links on it,
-    and trigger/play them from inside the post page to capture a working .m3u8.
-    """
+async def check_and_play_live_post(context, post_url: str):
     page = await context.new_page()
     captured = []
 
-    def attach_listener(target_page):
-        def on_request(req):
+    def attach_listener(p_obj):
+        def on_req(req):
             if ".m3u8" in req.url.lower():
                 captured.append({
                     "url": req.url,
@@ -95,100 +88,79 @@ async def play_from_post_page(context, post_url: str):
                     "origin": req.headers.get("origin") or f"{urlparse(post_url).scheme}://{urlparse(post_url).netloc}",
                     "user_agent": req.headers.get("user-agent") or UA,
                 })
-                print(f"    [CAPTURED] {req.url} | Referer={captured[-1]['referer']}")
-        target_page.on("request", on_request)
+        p_obj.on("request", on_req)
 
     attach_listener(page)
-    context.on("page", lambda new_p: attach_listener(new_p))
+    context.on("page", attach_listener)
 
     try:
-        await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=25000)
-        await page.wait_for_timeout(3500)
-
+        await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=15000)
+        await page.wait_for_timeout(1500)
         html = await page.content()
+
+        # Not live -> exit immediately without touching embeds
         if not is_live_page(html):
             print("  -> Not live (skip)")
             return None
 
-        print("  -> LIVE post open!")
+        print("  -> LIVE!")
         stream_urls = extract_stream_links(html, post_url)
-        print(f"  -> Stream/embed links in post: {len(stream_urls)}")
-
-        locators = page.locator("a, button, iframe")
-        count = await locators.count()
+        print(f"  -> Embed links: {len(stream_urls)}")
 
         for target_url in stream_urls:
-            print(f"  -> Triggering from post page: {target_url}")
+            # Stop immediately as soon as we get a working .m3u8
+            if captured:
+                for item in reversed(captured):
+                    if is_m3u8_working(item):
+                        return item
 
-            clicked = False
-            for i in range(min(count, 120)):
-                el = locators.nth(i)
-                try:
-                    href = await el.get_attribute("href")
-                    src = await el.get_attribute("src")
-                    data_src = await el.get_attribute("data-src")
-                    vals = [v for v in (href, src, data_src) if v]
-                    if any(urljoin(post_url, v.strip()) == target_url for v in vals):
-                        try:
-                            async with context.expect_page(timeout=3000) as popup_info:
-                                await el.click(timeout=2000)
-                            popup = await popup_info.value
-                            await popup.wait_for_timeout(5000)
-                            for sel in ("button", ".jw-icon-display", ".vjs-big-play-button", "video", "body"):
-                                try:
-                                    pl = popup.locator(sel).first
-                                    if await pl.count() > 0:
-                                        await pl.click(timeout=1000)
-                                        break
-                                except Exception:
-                                    pass
-                            await popup.wait_for_timeout(4000)
+            print(f"  -> Trying: {target_url}")
+            el = page.locator(f'a[href="{target_url}"], iframe[src="{target_url}"], iframe[data-src="{target_url}"]').first
+
+            try:
+                if await el.count() > 0:
+                    try:
+                        async with context.expect_page(timeout=2000) as pop_info:
+                            await el.click(timeout=1500)
+                        pop = await pop_info.value
+                        await pop.wait_for_timeout(2500)
+                        for sel in ("button", ".jw-icon-display", ".vjs-big-play-button", "video"):
                             try:
-                                await popup.close()
+                                b = pop.locator(sel).first
+                                if await b.count() > 0:
+                                    await b.click(timeout=800)
+                                    break
                             except Exception:
                                 pass
+                        # Short polling loop: exit the instant .m3u8 arrives
+                        for _ in range(5):
+                            if captured:
+                                break
+                            await pop.wait_for_timeout(600)
+                        try:
+                            await pop.close()
                         except Exception:
-                            await el.click(timeout=2000)
-                            await page.wait_for_timeout(5000)
-                            for sel in ("button", ".jw-icon-display", ".vjs-big-play-button", "video", "body"):
-                                try:
-                                    pl = page.locator(sel).first
-                                    if await pl.count() > 0:
-                                        await pl.click(timeout=1000)
-                                        break
-                                except Exception:
-                                    pass
-                            await page.wait_for_timeout(4000)
-                            if page.url != post_url:
-                                await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=20000)
-                                await page.wait_for_timeout(2500)
-                                locators = page.locator("a, button, iframe")
-                                count = await locators.count()
-                        clicked = True
-                        break
-                except Exception:
-                    continue
-
-            if not clicked:
-                try:
-                    await page.evaluate(
-                        """async (u) => {
-                            try { await fetch(u, { mode: 'no-cors' }); } catch (e) {}
-                        }""",
-                        target_url,
-                    )
-                    await page.wait_for_timeout(2500)
-                except Exception:
-                    pass
+                            pass
+                    except Exception:
+                        await el.click(timeout=1500)
+                        for _ in range(5):
+                            if captured:
+                                break
+                            await page.wait_for_timeout(600)
+                        if page.url != post_url:
+                            await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=12000)
+                            await page.wait_for_timeout(1000)
+                else:
+                    await page.evaluate("(u) => { fetch(u, { mode: 'no-cors' }).catch(() => {}); }", target_url)
+                    await page.wait_for_timeout(1200)
+            except Exception:
+                pass
 
             for item in reversed(captured):
                 if is_m3u8_working(item):
-                    print(f"  -> WORKING M3U8: {item['url']}")
+                    print(f"  -> GOT M3U8: {item['url']}")
                     return item
 
-        return None
-    except Exception as e:
-        print(f"  [WARN] Error on post {post_url}: {e}")
         return None
     finally:
         try:
@@ -201,13 +173,13 @@ async def run():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
         ctx = await browser.new_context(user_agent=UA, ignore_https_errors=True)
-        home_page = await ctx.new_page()
+        hp = await ctx.new_page()
 
-        print("[1] Opening homepage...")
-        await home_page.goto(HOME_URL, wait_until="domcontentloaded", timeout=25000)
-        await home_page.wait_for_timeout(2000)
-        home_html = await home_page.content()
-        await home_page.close()
+        print("[1] Fetching homepage...")
+        await hp.goto(HOME_URL, wait_until="domcontentloaded", timeout=15000)
+        await hp.wait_for_timeout(1200)
+        home_html = await hp.content()
+        await hp.close()
 
         soup = BeautifulSoup(home_html, "html.parser")
         posts = []
@@ -221,19 +193,19 @@ async def run():
                     title = (a.get("title") or a.get_text(" ", strip=True)).strip()
                     posts.append({"title": title, "url": href})
 
-        print(f"[2] Total posts found: {len(posts)}")
+        print(f"[2] Posts: {len(posts)}")
         playlist = []
 
         for post in posts:
             print(f"[POST] {post['title']}")
-            picked = await play_from_post_page(ctx, post["url"])
+            picked = await check_and_play_live_post(ctx, post["url"])
             if picked:
                 playlist.append({"title": post["title"], "stream": picked})
 
         await browser.close()
 
     if not playlist:
-        print("[DONE] No working live .m3u8 captured.")
+        print("[DONE] No working live .m3u8 found.")
         return
 
     lines = ["#EXTM3U"]
@@ -247,7 +219,7 @@ async def run():
     with open(OUT_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
-    print(f"[SAVED] {OUT_FILE} with {len(playlist)} channel(s).")
+    print(f"[SAVED] {OUT_FILE} ({len(playlist)} channel(s))")
 
 
 if __name__ == "__main__":
