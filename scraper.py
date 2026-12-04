@@ -14,26 +14,35 @@ UA = (
 
 
 def is_live_page(html: str) -> bool:
-    text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True).lower()
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text(" ", strip=True).lower()
     hlow = html.lower()
-    has_live = (
-        "live now" in text
-        or "watch live streaming" in text
+
+    has_live_ui = (
+        "watch live streaming" in text
         or "livestream 1" in text
+        or "livestream 2" in text
+        or "livestream 3" in text
+        or "live now" in text
         or "watch.php" in hlow
         or "sawlive" in hlow
     )
-    replay_only = (
-        "full show" in text
-        and any(x in text for x in ("tophd", "dailymotion", "ok video"))
-        and not has_live
+
+    is_replay_ui = (
+        ("full show" in text or "part 1" in text)
+        and any(h in text for h in ("tophd", "dailymotion", "ok video"))
+        and not has_live_ui
     )
-    return bool(has_live and not replay_only)
+
+    if is_replay_ui:
+        return False
+    return has_live_ui
 
 
 def extract_stream_links(html: str, base_url: str) -> list[str]:
     links = []
     soup = BeautifulSoup(html, "html.parser")
+
     for tag in soup.find_all(["a", "iframe", "source"]):
         for attr in ("href", "src", "data-src"):
             val = tag.get(attr)
@@ -60,14 +69,7 @@ def extract_stream_links(html: str, base_url: str) -> list[str]:
 
 def extract_post_logo(html: str, base_url: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
-    selectors = [
-        ".entry-content img",
-        ".post img",
-        ".thumb img",
-        "meta[property='og:image']",
-        "img",
-    ]
-    for sel in selectors:
+    for sel in (".entry-content img", ".post img", ".thumb img", "meta[property='og:image']", "img"):
         el = soup.select_one(sel)
         if not el:
             continue
@@ -95,6 +97,70 @@ def is_m3u8_working(item: dict) -> bool:
         return False
 
 
+async def auto_close_ads_and_play(target_page, captured: list):
+    """
+    Automatically click 'Close Ad', then 'Close X', then the central Play button
+    across main page and any child frames, stopping early once .m3u8 arrives.
+    """
+    scopes = [target_page] + list(target_page.frames)
+
+    # Step A: Click 'Close Ad' if visible
+    for sc in scopes:
+        if captured:
+            return
+        try:
+            loc = sc.get_by_text(re.compile(r"close\s*ad", re.I)).first
+            if await loc.count() > 0:
+                await loc.click(timeout=1200)
+                await target_page.wait_for_timeout(700)
+        except Exception:
+            pass
+
+    if captured:
+        return
+
+    # Step B: Click 'Close X' or 'Close' button if visible
+    for sc in scopes:
+        if captured:
+            return
+        try:
+            loc = sc.locator("button, a, div, span").filter(has_text=re.compile(r"^\s*close(\s*x)?\s*$", re.I)).first
+            if await loc.count() > 0:
+                await loc.click(timeout=1200)
+                await target_page.wait_for_timeout(700)
+        except Exception:
+            pass
+
+    if captured:
+        return
+
+    # Step C: Click Play button / video element
+    play_selectors = [
+        "button[aria-label*='play' i]",
+        ".jw-icon-display",
+        ".vjs-big-play-button",
+        ".plyr__control--overlaid",
+        "video",
+        "svg",
+        "canvas",
+    ]
+    for sc in scopes:
+        if captured:
+            return
+        for sel in play_selectors:
+            try:
+                loc = sc.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=1200)
+                    for _ in range(4):
+                        if captured:
+                            return
+                        await target_page.wait_for_timeout(500)
+                    break
+            except Exception:
+                continue
+
+
 async def check_and_play_live_post(context, post_url: str, fallback_logo: str = ""):
     page = await context.new_page()
     captured = []
@@ -119,22 +185,23 @@ async def check_and_play_live_post(context, post_url: str, fallback_logo: str = 
         html = await page.content()
 
         if not is_live_page(html):
-            print("  -> Not live (skip)")
+            print("  -> Not live / Replay only (skip)")
             return None
 
         logo = extract_post_logo(html, post_url) or fallback_logo
         print("  -> LIVE!")
         stream_urls = extract_stream_links(html, post_url)
-        print(f"  -> Embed links: {len(stream_urls)}")
+        print(f"  -> Live stream links: {len(stream_urls)}")
 
         for target_url in stream_urls:
-            if captured:
-                for item in reversed(captured):
-                    if is_m3u8_working(item):
-                        item["logo"] = logo
-                        return item
+            # If we already captured a working .m3u8, stop immediately
+            for item in reversed(captured):
+                if is_m3u8_working(item):
+                    item["logo"] = logo
+                    print(f"  -> WORKING M3U8: {item['url']}")
+                    return item
 
-            print(f"  -> Trying: {target_url}")
+            print(f"  -> Opening from post page: {target_url}")
             el = page.locator(f'a[href="{target_url}"], iframe[src="{target_url}"], iframe[data-src="{target_url}"]').first
 
             try:
@@ -143,29 +210,17 @@ async def check_and_play_live_post(context, post_url: str, fallback_logo: str = 
                         async with context.expect_page(timeout=2000) as pop_info:
                             await el.click(timeout=1500)
                         pop = await pop_info.value
-                        await pop.wait_for_timeout(2500)
-                        for sel in ("button", ".jw-icon-display", ".vjs-big-play-button", "video"):
-                            try:
-                                b = pop.locator(sel).first
-                                if await b.count() > 0:
-                                    await b.click(timeout=800)
-                                    break
-                            except Exception:
-                                pass
-                        for _ in range(5):
-                            if captured:
-                                break
-                            await pop.wait_for_timeout(600)
+                        await pop.wait_for_load_state("domcontentloaded", timeout=10000)
+                        await pop.wait_for_timeout(1200)
+                        await auto_close_ads_and_play(pop, captured)
                         try:
                             await pop.close()
                         except Exception:
                             pass
                     except Exception:
                         await el.click(timeout=1500)
-                        for _ in range(5):
-                            if captured:
-                                break
-                            await page.wait_for_timeout(600)
+                        await page.wait_for_timeout(1200)
+                        await auto_close_ads_and_play(page, captured)
                         if page.url != post_url:
                             await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=12000)
                             await page.wait_for_timeout(1000)
@@ -178,7 +233,7 @@ async def check_and_play_live_post(context, post_url: str, fallback_logo: str = 
             for item in reversed(captured):
                 if is_m3u8_working(item):
                     item["logo"] = logo
-                    print(f"  -> GOT M3U8: {item['url']}")
+                    print(f"  -> WORKING M3U8: {item['url']}")
                     return item
 
         return None
