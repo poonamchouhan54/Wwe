@@ -58,6 +58,26 @@ def extract_stream_links(html: str, base_url: str) -> list[str]:
     return out
 
 
+def extract_post_logo(html: str, base_url: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    selectors = [
+        ".entry-content img",
+        ".post img",
+        ".thumb img",
+        "meta[property='og:image']",
+        "img",
+    ]
+    for sel in selectors:
+        el = soup.select_one(sel)
+        if not el:
+            continue
+        for attr in ("content", "src", "data-src", "data-lazy-src"):
+            val = el.get(attr)
+            if val and not val.startswith("data:"):
+                return urljoin(base_url, val.strip())
+    return ""
+
+
 def is_m3u8_working(item: dict) -> bool:
     headers = {
         "User-Agent": item.get("user_agent") or UA,
@@ -75,7 +95,7 @@ def is_m3u8_working(item: dict) -> bool:
         return False
 
 
-async def check_and_play_live_post(context, post_url: str):
+async def check_and_play_live_post(context, post_url: str, fallback_logo: str = ""):
     page = await context.new_page()
     captured = []
 
@@ -98,20 +118,20 @@ async def check_and_play_live_post(context, post_url: str):
         await page.wait_for_timeout(1500)
         html = await page.content()
 
-        # Not live -> exit immediately without touching embeds
         if not is_live_page(html):
             print("  -> Not live (skip)")
             return None
 
+        logo = extract_post_logo(html, post_url) or fallback_logo
         print("  -> LIVE!")
         stream_urls = extract_stream_links(html, post_url)
         print(f"  -> Embed links: {len(stream_urls)}")
 
         for target_url in stream_urls:
-            # Stop immediately as soon as we get a working .m3u8
             if captured:
                 for item in reversed(captured):
                     if is_m3u8_working(item):
+                        item["logo"] = logo
                         return item
 
             print(f"  -> Trying: {target_url}")
@@ -132,7 +152,6 @@ async def check_and_play_live_post(context, post_url: str):
                                     break
                             except Exception:
                                 pass
-                        # Short polling loop: exit the instant .m3u8 arrives
                         for _ in range(5):
                             if captured:
                                 break
@@ -158,6 +177,7 @@ async def check_and_play_live_post(context, post_url: str):
 
             for item in reversed(captured):
                 if is_m3u8_working(item):
+                    item["logo"] = logo
                     print(f"  -> GOT M3U8: {item['url']}")
                     return item
 
@@ -191,14 +211,21 @@ async def run():
                 if href not in seen:
                     seen.add(href)
                     title = (a.get("title") or a.get_text(" ", strip=True)).strip()
-                    posts.append({"title": title, "url": href})
+                    img = item.select_one(".thumb img") or item.select_one("img")
+                    logo_url = ""
+                    if img:
+                        for attr in ("src", "data-src", "data-lazy-src"):
+                            if img.get(attr) and not img[attr].startswith("data:"):
+                                logo_url = urljoin(HOME_URL, img[attr].strip())
+                                break
+                    posts.append({"title": title, "url": href, "logo": logo_url})
 
         print(f"[2] Posts: {len(posts)}")
         playlist = []
 
         for post in posts:
             print(f"[POST] {post['title']}")
-            picked = await check_and_play_live_post(ctx, post["url"])
+            picked = await check_and_play_live_post(ctx, post["url"], fallback_logo=post.get("logo", ""))
             if picked:
                 playlist.append({"title": post["title"], "stream": picked})
 
@@ -211,7 +238,8 @@ async def run():
     lines = ["#EXTM3U"]
     for i, entry in enumerate(playlist, 1):
         s = entry["stream"]
-        lines.append(f'#EXTINF:-1 tvg-id="wrestling_{i}" group-title="Wrestling Live",{entry["title"]}')
+        logo_attr = f' tvg-logo="{s["logo"]}"' if s.get("logo") else ""
+        lines.append(f'#EXTINF:-1 tvg-id="wrestling_{i}"{logo_attr} group-title="Wrestling Live",{entry["title"]}')
         lines.append(f'#EXTVLCOPT:http-referrer={s["referer"]}')
         lines.append(f'#EXTVLCOPT:http-user-agent={s["user_agent"]}')
         lines.append(s["url"])
