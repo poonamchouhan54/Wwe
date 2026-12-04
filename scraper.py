@@ -11,6 +11,7 @@ UA = (
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 )
+HEADERS = {"User-Agent": UA, "Referer": HOME_URL}
 
 
 def is_live_page(html: str) -> bool:
@@ -80,6 +81,22 @@ def extract_post_logo(html: str, base_url: str) -> str:
     return ""
 
 
+def fetch_sync(url: str) -> str:
+    r = requests.get(url, headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    return r.text
+
+
+async def check_single_post_fast(post: dict):
+    try:
+        html = await asyncio.to_thread(fetch_sync, post["url"])
+        live = is_live_page(html)
+        return {**post, "html": html, "live": live}
+    except Exception as e:
+        print(f"[WARN] Fetch failed {post['url']}: {e}")
+        return {**post, "html": "", "live": False}
+
+
 def is_m3u8_working(item: dict) -> bool:
     headers = {
         "User-Agent": item.get("user_agent") or UA,
@@ -88,7 +105,7 @@ def is_m3u8_working(item: dict) -> bool:
     if item.get("origin"):
         headers["Origin"] = item["origin"]
     try:
-        r = requests.get(item["url"], headers=headers, timeout=8)
+        r = requests.get(item["url"], headers=headers, timeout=6)
         if r.status_code != 200:
             return False
         body = r.text.strip()
@@ -98,43 +115,36 @@ def is_m3u8_working(item: dict) -> bool:
 
 
 async def auto_close_ads_and_play(target_page, captured: list):
-    """
-    Automatically click 'Close Ad', then 'Close X', then the central Play button
-    across main page and any child frames, stopping early once .m3u8 arrives.
-    """
     scopes = [target_page] + list(target_page.frames)
 
-    # Step A: Click 'Close Ad' if visible
     for sc in scopes:
         if captured:
             return
         try:
             loc = sc.get_by_text(re.compile(r"close\s*ad", re.I)).first
             if await loc.count() > 0:
-                await loc.click(timeout=1200)
-                await target_page.wait_for_timeout(700)
+                await loc.click(timeout=1000)
+                await target_page.wait_for_timeout(500)
         except Exception:
             pass
 
     if captured:
         return
 
-    # Step B: Click 'Close X' or 'Close' button if visible
     for sc in scopes:
         if captured:
             return
         try:
             loc = sc.locator("button, a, div, span").filter(has_text=re.compile(r"^\s*close(\s*x)?\s*$", re.I)).first
             if await loc.count() > 0:
-                await loc.click(timeout=1200)
-                await target_page.wait_for_timeout(700)
+                await loc.click(timeout=1000)
+                await target_page.wait_for_timeout(500)
         except Exception:
             pass
 
     if captured:
         return
 
-    # Step C: Click Play button / video element
     play_selectors = [
         "button[aria-label*='play' i]",
         ".jw-icon-display",
@@ -151,17 +161,21 @@ async def auto_close_ads_and_play(target_page, captured: list):
             try:
                 loc = sc.locator(sel).first
                 if await loc.count() > 0:
-                    await loc.click(timeout=1200)
+                    await loc.click(timeout=1000)
                     for _ in range(4):
                         if captured:
                             return
-                        await target_page.wait_for_timeout(500)
+                        await target_page.wait_for_timeout(400)
                     break
             except Exception:
                 continue
 
 
-async def check_and_play_live_post(context, post_url: str, fallback_logo: str = ""):
+async def extract_m3u8_for_live_post(context, post: dict):
+    post_url = post["url"]
+    logo = extract_post_logo(post["html"], post_url) or post.get("logo", "")
+    stream_urls = extract_stream_links(post["html"], post_url)
+
     page = await context.new_page()
     captured = []
 
@@ -180,60 +194,52 @@ async def check_and_play_live_post(context, post_url: str, fallback_logo: str = 
     context.on("page", attach_listener)
 
     try:
-        await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=15000)
-        await page.wait_for_timeout(1500)
-        html = await page.content()
+        await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=12000)
+        await page.wait_for_timeout(1000)
 
-        if not is_live_page(html):
-            print("  -> Not live / Replay only (skip)")
-            return None
+        if not stream_urls:
+            stream_urls = extract_stream_links(await page.content(), post_url)
 
-        logo = extract_post_logo(html, post_url) or fallback_logo
-        print("  -> LIVE!")
-        stream_urls = extract_stream_links(html, post_url)
-        print(f"  -> Live stream links: {len(stream_urls)}")
+        print(f"  -> Stream links: {len(stream_urls)}")
 
         for target_url in stream_urls:
-            # If we already captured a working .m3u8, stop immediately
             for item in reversed(captured):
                 if is_m3u8_working(item):
                     item["logo"] = logo
-                    print(f"  -> WORKING M3U8: {item['url']}")
                     return item
 
-            print(f"  -> Opening from post page: {target_url}")
+            print(f"  -> Trying: {target_url}")
             el = page.locator(f'a[href="{target_url}"], iframe[src="{target_url}"], iframe[data-src="{target_url}"]').first
 
             try:
                 if await el.count() > 0:
                     try:
-                        async with context.expect_page(timeout=2000) as pop_info:
-                            await el.click(timeout=1500)
+                        async with context.expect_page(timeout=1800) as pop_info:
+                            await el.click(timeout=1200)
                         pop = await pop_info.value
-                        await pop.wait_for_load_state("domcontentloaded", timeout=10000)
-                        await pop.wait_for_timeout(1200)
+                        await pop.wait_for_load_state("domcontentloaded", timeout=8000)
+                        await pop.wait_for_timeout(800)
                         await auto_close_ads_and_play(pop, captured)
                         try:
                             await pop.close()
                         except Exception:
                             pass
                     except Exception:
-                        await el.click(timeout=1500)
-                        await page.wait_for_timeout(1200)
+                        await el.click(timeout=1200)
+                        await page.wait_for_timeout(800)
                         await auto_close_ads_and_play(page, captured)
                         if page.url != post_url:
-                            await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=12000)
-                            await page.wait_for_timeout(1000)
+                            await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=10000)
                 else:
                     await page.evaluate("(u) => { fetch(u, { mode: 'no-cors' }).catch(() => {}); }", target_url)
-                    await page.wait_for_timeout(1200)
+                    await page.wait_for_timeout(800)
             except Exception:
                 pass
 
             for item in reversed(captured):
                 if is_m3u8_working(item):
                     item["logo"] = logo
-                    print(f"  -> WORKING M3U8: {item['url']}")
+                    print(f"  -> GOT M3U8: {item['url']}")
                     return item
 
         return None
@@ -244,52 +250,7 @@ async def check_and_play_live_post(context, post_url: str, fallback_logo: str = 
             pass
 
 
-async def run():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        ctx = await browser.new_context(user_agent=UA, ignore_https_errors=True)
-        hp = await ctx.new_page()
-
-        print("[1] Fetching homepage...")
-        await hp.goto(HOME_URL, wait_until="domcontentloaded", timeout=15000)
-        await hp.wait_for_timeout(1200)
-        home_html = await hp.content()
-        await hp.close()
-
-        soup = BeautifulSoup(home_html, "html.parser")
-        posts = []
-        seen = set()
-        for item in soup.select(".loop-content .item"):
-            a = item.select_one("h2.entry-title a") or item.select_one("a.clip-link")
-            if a and a.has_attr("href"):
-                href = urljoin(HOME_URL, a["href"].strip())
-                if href not in seen:
-                    seen.add(href)
-                    title = (a.get("title") or a.get_text(" ", strip=True)).strip()
-                    img = item.select_one(".thumb img") or item.select_one("img")
-                    logo_url = ""
-                    if img:
-                        for attr in ("src", "data-src", "data-lazy-src"):
-                            if img.get(attr) and not img[attr].startswith("data:"):
-                                logo_url = urljoin(HOME_URL, img[attr].strip())
-                                break
-                    posts.append({"title": title, "url": href, "logo": logo_url})
-
-        print(f"[2] Posts: {len(posts)}")
-        playlist = []
-
-        for post in posts:
-            print(f"[POST] {post['title']}")
-            picked = await check_and_play_live_post(ctx, post["url"], fallback_logo=post.get("logo", ""))
-            if picked:
-                playlist.append({"title": post["title"], "stream": picked})
-
-        await browser.close()
-
-    if not playlist:
-        print("[DONE] No working live .m3u8 found.")
-        return
-
+def write_playlist(playlist: list):
     lines = ["#EXTM3U"]
     for i, entry in enumerate(playlist, 1):
         s = entry["stream"]
@@ -302,7 +263,56 @@ async def run():
     with open(OUT_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
-    print(f"[SAVED] {OUT_FILE} ({len(playlist)} channel(s))")
+
+async def run():
+    print("[1] Fetching homepage & checking all posts in parallel...")
+    home_html = await asyncio.to_thread(fetch_sync, HOME_URL)
+    soup = BeautifulSoup(home_html, "html.parser")
+
+    posts = []
+    seen = set()
+    for item in soup.select(".loop-content .item"):
+        a = item.select_one("h2.entry-title a") or item.select_one("a.clip-link")
+        if a and a.has_attr("href"):
+            href = urljoin(HOME_URL, a["href"].strip())
+            if href not in seen:
+                seen.add(href)
+                title = (a.get("title") or a.get_text(" ", strip=True)).strip()
+                img = item.select_one(".thumb img") or item.select_one("img")
+                logo_url = ""
+                if img:
+                    for attr in ("src", "data-src", "data-lazy-src"):
+                        if img.get(attr) and not img[attr].startswith("data:"):
+                            logo_url = urljoin(HOME_URL, img[attr].strip())
+                            break
+                posts.append({"title": title, "url": href, "logo": logo_url})
+
+    # Check ALL posts simultaneously in background
+    checked = await asyncio.gather(*(check_single_post_fast(p) for p in posts))
+    live_posts = [c for c in checked if c["live"]]
+    print(f"[2] Total posts: {len(posts)} | LIVE posts: {len(live_posts)}")
+
+    # If no live posts, write empty playlist immediately without launching browser
+    if not live_posts:
+        write_playlist([])
+        print(f"[DONE] No live posts. Wrote empty {OUT_FILE}.")
+        return
+
+    playlist = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        ctx = await browser.new_context(user_agent=UA, ignore_https_errors=True)
+        try:
+            for lp in live_posts:
+                print(f"[LIVE POST] {lp['title']}")
+                picked = await extract_m3u8_for_live_post(ctx, lp)
+                if picked:
+                    playlist.append({"title": lp["title"], "stream": picked})
+        finally:
+            await browser.close()
+
+    write_playlist(playlist)
+    print(f"[SAVED] {OUT_FILE} with {len(playlist)} channel(s).")
 
 
 if __name__ == "__main__":
