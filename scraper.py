@@ -42,7 +42,7 @@ def check_m3u8_sync(item: dict) -> bool:
         headers["Origin"] = item["origin"]
     try:
         r = requests.get(item["url"], headers=headers, timeout=6)
-        print(f"      [VERIFY] status={r.status_code} | {item['url'][:80]}")
+        print(f"      [VERIFY] status={r.status_code} | {item['url'][:90]}")
         if r.status_code != 200:
             return False
         body = r.text.strip()
@@ -61,46 +61,56 @@ async def is_m3u8_working(item: dict) -> bool:
 
 async def click_ads_and_play(target_page, captured: list):
     scopes = [target_page] + list(target_page.frames)
+    for idx, fr in enumerate(target_page.frames):
+        if fr.url and fr.url != "about:blank":
+            print(f"      [FRAME {idx}] {fr.url[:90]}")
 
     # 1. Close Ad
     for sc in scopes:
+        if captured:
+            return
         try:
             loc = sc.get_by_text(re.compile(r"close\s*ad", re.I)).first
-            if await loc.count() > 0:
+            if await loc.count() > 0 and await loc.is_visible():
                 await loc.click(timeout=900)
                 print("      -> Clicked Close Ad")
-                await target_page.wait_for_timeout(600)
+                await target_page.wait_for_timeout(700)
         except Exception:
             pass
 
     # 2. Close X
     for sc in scopes:
+        if captured:
+            return
         try:
             loc = sc.locator("button, a, div, span").filter(has_text=re.compile(r"^\s*close(\s*x)?\s*$", re.I)).first
-            if await loc.count() > 0:
+            if await loc.count() > 0 and await loc.is_visible():
                 await loc.click(timeout=900)
                 print("      -> Clicked Close X")
-                await target_page.wait_for_timeout(600)
+                await target_page.wait_for_timeout(700)
         except Exception:
             pass
 
-    # 3. Play
+    # 3. Play (prioritize real player controls over random svg icons)
+    play_selectors = [
+        "button[aria-label*='play' i]",
+        "[class*='play' i]",
+        ".jw-icon-display",
+        ".vjs-big-play-button",
+        ".plyr__control--overlaid",
+        "video",
+        "canvas",
+    ]
     for sc in scopes:
-        for sel in (
-            "button[aria-label*='play' i]",
-            ".jw-icon-display",
-            ".vjs-big-play-button",
-            ".plyr__control--overlaid",
-            "video",
-            "svg",
-            "canvas",
-        ):
+        if captured:
+            return
+        for sel in play_selectors:
             try:
                 loc = sc.locator(sel).first
-                if await loc.count() > 0:
+                if await loc.count() > 0 and await loc.is_visible():
                     await loc.click(timeout=900)
                     print(f"      -> Clicked Play ({sel})")
-                    for _ in range(5):
+                    for _ in range(6):
                         if captured:
                             return
                         await target_page.wait_for_timeout(600)
@@ -116,7 +126,8 @@ async def _process_post(context, post: dict):
 
     def attach(p_obj):
         def on_req(req):
-            if ".m3u8" in req.url.lower():
+            u = req.url.lower()
+            if ".m3u8" in u or "m3u8" in u:
                 item = {
                     "url": req.url,
                     "referer": req.headers.get("referer") or post_url,
@@ -132,7 +143,7 @@ async def _process_post(context, post: dict):
 
     try:
         await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=10000)
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(1200)
 
         body_text = (await page.inner_text("body")).lower()
         ls1_loc = page.locator("a, button").filter(has_text=re.compile(r"livestream\s*1", re.I))
@@ -146,13 +157,15 @@ async def _process_post(context, post: dict):
 
         for i in range(min(cnt, 2)):
             btn = ls1_loc.nth(i)
-            print(f"  -> Clicking Livestream 1 #{i + 1}")
+            href_val = await btn.get_attribute("href")
+            print(f"  -> Clicking Livestream 1 #{i + 1} (href={href_val})")
             try:
-                async with context.expect_page(timeout=1800) as pop_info:
+                async with context.expect_page(timeout=2000) as pop_info:
                     await btn.click(timeout=1000)
                 pop = await pop_info.value
                 await pop.wait_for_load_state("domcontentloaded", timeout=8000)
-                await pop.wait_for_timeout(1000)
+                await pop.wait_for_timeout(1200)
+                print(f"    [OPENED POPUP] {pop.url}")
                 await click_ads_and_play(pop, captured)
                 try:
                     await pop.close()
@@ -163,7 +176,8 @@ async def _process_post(context, post: dict):
                     await btn.click(timeout=1000)
                 except Exception:
                     pass
-                await page.wait_for_timeout(1000)
+                await page.wait_for_timeout(1200)
+                print(f"    [CURRENT PAGE] {page.url}")
                 await click_ads_and_play(page, captured)
                 if page.url != post_url:
                     try:
@@ -179,7 +193,7 @@ async def _process_post(context, post: dict):
         if captured:
             best = captured[-1]
             best["logo"] = logo
-            print("  -> Using latest captured .m3u8 (verification did not return 200)")
+            print("  -> Using latest captured .m3u8")
             return best
 
         return None
@@ -192,7 +206,7 @@ async def _process_post(context, post: dict):
 
 async def process_post_capped(context, post: dict):
     try:
-        return await asyncio.wait_for(_process_post(context, post), timeout=35)
+        return await asyncio.wait_for(_process_post(context, post), timeout=40)
     except Exception as e:
         print(f"  [POST ERR] {e}")
         return None
