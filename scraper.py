@@ -20,56 +20,25 @@ def get_dom_sync(url: str) -> str:
     return r.text
 
 
-def is_live_dom(dom_html: str) -> bool:
+def has_livestream_1(dom_html: str) -> bool:
     soup = BeautifulSoup(dom_html, "html.parser")
     text = soup.get_text(" ", strip=True).lower()
-    hlow = dom_html.lower()
-
-    has_live = (
-        "watch live streaming" in text
-        or "livestream 1" in text
-        or "livestream 2" in text
-        or "livestream 3" in text
-        or "live now" in text
-        or "watch.php" in hlow
-        or "sawlive" in hlow
-    )
-
-    is_replay = (
-        ("full show" in text or "part 1" in text)
-        and any(h in text for h in ("tophd", "dailymotion", "ok video"))
-        and not has_live
-    )
-
-    return bool(has_live and not is_replay)
+    return "livestream 1" in text
 
 
-def extract_links_from_dom(dom_html: str, base_url: str) -> list[str]:
-    links = []
+def extract_livestream_1_links(dom_html: str, base_url: str) -> list[str]:
     soup = BeautifulSoup(dom_html, "html.parser")
+    links = []
 
-    for tag in soup.find_all(["a", "iframe", "source"]):
-        for attr in ("href", "src", "data-src"):
-            val = tag.get(attr)
-            if val:
-                u = urljoin(base_url, val.strip())
-                low = u.lower()
-                if any(k in low for k in ("watch.php", "/embed/", "sawlive", "afiyukent", ".m3u8")):
-                    links.append(u)
+    for a in soup.find_all("a", href=True):
+        label = a.get_text(" ", strip=True).lower()
+        title_attr = (a.get("title") or "").lower()
+        if "livestream 1" in label or "livestream 1" in title_attr:
+            u = urljoin(base_url, a["href"].strip())
+            if u not in links:
+                links.append(u)
 
-    raw = re.findall(
-        r"""https?://[^\s"'<>\\()]+(?:watch\.php[^\s"'<>\\()]*|/embed/[^\s"'<>\\()]*|\.m3u8[^\s"'<>\\()]*)""",
-        dom_html.replace("\\/", "/"),
-        flags=re.I,
-    )
-    links.extend(x.strip().rstrip("&quot;") for x in raw)
-
-    out, seen = [], set()
-    for u in links:
-        if u not in seen:
-            seen.add(u)
-            out.append(u)
-    return out
+    return links
 
 
 def extract_logo_from_dom(dom_html: str, base_url: str) -> str:
@@ -85,16 +54,16 @@ def extract_logo_from_dom(dom_html: str, base_url: str) -> str:
     return ""
 
 
-async def scan_href_live_only(post: dict):
+async def scan_post_for_livestream_1(post: dict):
     try:
-        dom = await asyncio.wait_for(asyncio.to_thread(get_dom_sync, post["url"]), timeout=9)
-        if not is_live_dom(dom):
+        dom = await asyncio.wait_for(asyncio.to_thread(get_dom_sync, post["url"]), timeout=8)
+        if not has_livestream_1(dom):
             return None
         return {
             **post,
             "dom": dom,
             "logo": extract_logo_from_dom(dom, post["url"]) or post.get("logo", ""),
-            "embeds": extract_links_from_dom(dom, post["url"]),
+            "ls1_links": extract_livestream_1_links(dom, post["url"]),
         }
     except Exception:
         return None
@@ -127,6 +96,7 @@ async def is_m3u8_ok(item: dict) -> bool:
 async def click_ads_and_play(target_page, captured: list):
     scopes = [target_page] + list(target_page.frames)
 
+    # 1. Close Ad
     for sc in scopes:
         if captured:
             return
@@ -141,6 +111,7 @@ async def click_ads_and_play(target_page, captured: list):
     if captured:
         return
 
+    # 2. Close X
     for sc in scopes:
         if captured:
             return
@@ -155,10 +126,19 @@ async def click_ads_and_play(target_page, captured: list):
     if captured:
         return
 
+    # 3. Play
     for sc in scopes:
         if captured:
             return
-        for sel in ("button[aria-label*='play' i]", ".jw-icon-display", ".vjs-big-play-button", ".plyr__control--overlaid", "video", "svg", "canvas"):
+        for sel in (
+            "button[aria-label*='play' i]",
+            ".jw-icon-display",
+            ".vjs-big-play-button",
+            ".plyr__control--overlaid",
+            "video",
+            "svg",
+            "canvas",
+        ):
             try:
                 loc = sc.locator(sel).first
                 if await loc.count() > 0:
@@ -172,10 +152,10 @@ async def click_ads_and_play(target_page, captured: list):
                 continue
 
 
-async def _play_live_post(context, post: dict):
+async def _open_livestream_1_and_capture(context, post: dict):
     post_url = post["url"]
     logo = post.get("logo", "")
-    embeds = post.get("embeds", [])
+    ls1_links = post.get("ls1_links", [])
 
     page = await context.new_page()
     captured = []
@@ -189,6 +169,7 @@ async def _play_live_post(context, post: dict):
                     "origin": req.headers.get("origin") or f"{urlparse(post_url).scheme}://{urlparse(post_url).netloc}",
                     "user_agent": req.headers.get("user-agent") or UA,
                 })
+                print(f"    [SNIFFED] {req.url}")
         p_obj.on("request", on_req)
 
     attach(page)
@@ -197,49 +178,59 @@ async def _play_live_post(context, post: dict):
     try:
         await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=9000)
         await page.wait_for_timeout(600)
-        if not embeds:
-            embeds = extract_links_from_dom(await page.content(), post_url)
 
-        for emb_url in embeds[:4]:
+        # Click only "Livestream 1" link(s) on the post page
+        ls1_loc = page.locator("a").filter(has_text=re.compile(r"livestream\s*1", re.I))
+        loc_count = await ls1_loc.count()
+        print(f"  -> Livestream 1 buttons/links: {loc_count}")
+
+        for idx in range(min(loc_count, 3)):
             for item in reversed(captured):
                 if await is_m3u8_ok(item):
                     item["logo"] = logo
                     return item
 
-            el = page.locator(f'a[href="{emb_url}"], iframe[src="{emb_url}"], iframe[data-src="{emb_url}"]').first
+            btn = ls1_loc.nth(idx)
             try:
-                if await el.count() > 0:
-                    try:
-                        async with context.expect_page(timeout=1200) as pop_info:
-                            await el.click(timeout=800)
-                        pop = await pop_info.value
-                        await pop.wait_for_timeout(600)
-                        await click_ads_and_play(pop, captured)
-                        try:
-                            await pop.close()
-                        except Exception:
-                            pass
-                    except Exception:
-                        try:
-                            await el.click(timeout=800)
-                        except Exception:
-                            pass
-                        await page.wait_for_timeout(600)
-                        await click_ads_and_play(page, captured)
-                        if page.url != post_url:
-                            try:
-                                await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=7000)
-                            except Exception:
-                                pass
-                else:
-                    await page.evaluate("(u) => { fetch(u, { mode: 'no-cors' }).catch(() => {}); }", emb_url)
-                    await page.wait_for_timeout(500)
+                async with context.expect_page(timeout=1200) as pop_info:
+                    await btn.click(timeout=800)
+                pop = await pop_info.value
+                await pop.wait_for_timeout(600)
+                await click_ads_and_play(pop, captured)
+                try:
+                    await pop.close()
+                except Exception:
+                    pass
             except Exception:
-                pass
+                try:
+                    await btn.click(timeout=800)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(600)
+                await click_ads_and_play(page, captured)
+                if page.url != post_url:
+                    try:
+                        await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=7000)
+                    except Exception:
+                        pass
 
             for item in reversed(captured):
                 if await is_m3u8_ok(item):
                     item["logo"] = logo
+                    print(f"  -> WORKING M3U8: {item['url']}")
+                    return item
+
+        # Fallback if link href was captured in DOM and didn't trigger via click
+        for u in ls1_links[:2]:
+            try:
+                await page.evaluate("(link) => { fetch(link, { mode: 'no-cors' }).catch(() => {}); }", u)
+                await page.wait_for_timeout(500)
+            except Exception:
+                pass
+            for item in reversed(captured):
+                if await is_m3u8_ok(item):
+                    item["logo"] = logo
+                    print(f"  -> WORKING M3U8: {item['url']}")
                     return item
 
         return None
@@ -250,9 +241,9 @@ async def _play_live_post(context, post: dict):
             pass
 
 
-async def play_live_post_capped(context, post: dict):
+async def play_ls1_post_capped(context, post: dict):
     try:
-        return await asyncio.wait_for(_play_live_post(context, post), timeout=25)
+        return await asyncio.wait_for(_open_livestream_1_and_capture(context, post), timeout=25)
     except Exception:
         return None
 
@@ -272,7 +263,7 @@ def save_m3u(playlist: list):
 
 
 async def run():
-    print("[1] Fetching main page DOM...")
+    print("[1] Fetching homepage DOM...")
     home_dom = await asyncio.wait_for(asyncio.to_thread(get_dom_sync, HOME_URL), timeout=10)
     soup = BeautifulSoup(home_dom, "html.parser")
 
@@ -294,14 +285,14 @@ async def run():
                             break
                 hrefs.append({"title": title, "url": u, "logo": logo})
 
-    print(f"[2] Checking {len(hrefs)} href DOMs in background...")
-    results = await asyncio.gather(*(scan_href_live_only(h) for h in hrefs))
-    live_posts = [r for r in results if r is not None]
-    print(f"[3] LIVE only: {len(live_posts)} (ignored {len(hrefs) - len(live_posts)})")
+    print(f"[2] Checking {len(hrefs)} posts for 'Livestream 1'...")
+    scanned = await asyncio.gather(*(scan_post_for_livestream_1(h) for h in hrefs))
+    ls1_posts = [s for s in scanned if s is not None]
+    print(f"[3] Posts with 'Livestream 1': {len(ls1_posts)}")
 
-    if not live_posts:
+    if not ls1_posts:
         save_m3u([])
-        print(f"[DONE] No live posts. Empty {OUT_FILE} written.")
+        print(f"[DONE] No 'Livestream 1' post found. Empty {OUT_FILE} written.")
         return
 
     playlist = []
@@ -309,9 +300,9 @@ async def run():
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
         ctx = await browser.new_context(user_agent=UA, ignore_https_errors=True)
         try:
-            for lp in live_posts:
-                print(f"[LIVE] {lp['title']}")
-                picked = await play_live_post_capped(ctx, lp)
+            for lp in ls1_posts:
+                print(f"[LS1 POST] {lp['title']}")
+                picked = await play_ls1_post_capped(ctx, lp)
                 if picked:
                     playlist.append({"title": lp["title"], "stream": picked})
         finally:
