@@ -12,6 +12,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 )
 HEADERS = {"User-Agent": UA, "Referer": HOME_URL}
+AD_FRAME_SKIP = ("doubleclick.net", "googlesyndication.com", "google.com/recaptcha", "adtrafficquality")
 
 
 def get_html_sync(url: str) -> str:
@@ -59,24 +60,35 @@ async def is_m3u8_working(item: dict) -> bool:
         return False
 
 
+def get_player_scopes(target_page):
+    scopes = [target_page]
+    for fr in target_page.frames:
+        u = (fr.url or "").lower()
+        if not u or u == "about:blank":
+            continue
+        if any(skip in u for skip in AD_FRAME_SKIP):
+            continue
+        scopes.append(fr)
+    return scopes
+
+
 async def click_ads_and_play(target_page, captured: list):
-    scopes = [target_page] + list(target_page.frames)
-    for idx, fr in enumerate(target_page.frames):
-        if fr.url and fr.url != "about:blank":
-            print(f"      [FRAME {idx}] {fr.url[:90]}")
+    scopes = get_player_scopes(target_page)
 
     # 1. Close Ad
     for sc in scopes:
         if captured:
             return
-        try:
-            loc = sc.get_by_text(re.compile(r"close\s*ad", re.I)).first
-            if await loc.count() > 0 and await loc.is_visible():
-                await loc.click(timeout=900)
-                print("      -> Clicked Close Ad")
-                await target_page.wait_for_timeout(700)
-        except Exception:
-            pass
+        for pat in (r"close\s*ad", r"skip\s*ad"):
+            try:
+                loc = sc.locator("button, a, div, span").filter(has_text=re.compile(pat, re.I)).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=1000, force=True)
+                    print("      -> Clicked Close Ad")
+                    await target_page.wait_for_timeout(700)
+                    break
+            except Exception:
+                pass
 
     # 2. Close X
     for sc in scopes:
@@ -84,33 +96,32 @@ async def click_ads_and_play(target_page, captured: list):
             return
         try:
             loc = sc.locator("button, a, div, span").filter(has_text=re.compile(r"^\s*close(\s*x)?\s*$", re.I)).first
-            if await loc.count() > 0 and await loc.is_visible():
-                await loc.click(timeout=900)
+            if await loc.count() > 0:
+                await loc.click(timeout=1000, force=True)
                 print("      -> Clicked Close X")
                 await target_page.wait_for_timeout(700)
         except Exception:
             pass
 
-    # 3. Play (prioritize real player controls over random svg icons)
-    play_selectors = [
-        "button[aria-label*='play' i]",
-        "[class*='play' i]",
-        ".jw-icon-display",
-        ".vjs-big-play-button",
-        ".plyr__control--overlaid",
-        "video",
-        "canvas",
-    ]
+    # 3. Play
     for sc in scopes:
         if captured:
             return
-        for sel in play_selectors:
+        for sel in (
+            "button[aria-label*='play' i]",
+            ".jw-icon-display",
+            ".vjs-big-play-button",
+            ".plyr__control--overlaid",
+            "video",
+            "[class*='play' i]",
+            "canvas",
+        ):
             try:
                 loc = sc.locator(sel).first
-                if await loc.count() > 0 and await loc.is_visible():
-                    await loc.click(timeout=900)
+                if await loc.count() > 0:
+                    await loc.click(timeout=1000, force=True)
                     print(f"      -> Clicked Play ({sel})")
-                    for _ in range(6):
+                    for _ in range(7):
                         if captured:
                             return
                         await target_page.wait_for_timeout(600)
@@ -143,7 +154,7 @@ async def _process_post(context, post: dict):
 
     try:
         await page.goto(post_url, referer=HOME_URL, wait_until="domcontentloaded", timeout=10000)
-        await page.wait_for_timeout(1200)
+        await page.wait_for_timeout(1000)
 
         body_text = (await page.inner_text("body")).lower()
         ls1_loc = page.locator("a, button").filter(has_text=re.compile(r"livestream\s*1", re.I))
@@ -177,7 +188,6 @@ async def _process_post(context, post: dict):
                 except Exception:
                     pass
                 await page.wait_for_timeout(1200)
-                print(f"    [CURRENT PAGE] {page.url}")
                 await click_ads_and_play(page, captured)
                 if page.url != post_url:
                     try:
@@ -206,7 +216,7 @@ async def _process_post(context, post: dict):
 
 async def process_post_capped(context, post: dict):
     try:
-        return await asyncio.wait_for(_process_post(context, post), timeout=40)
+        return await asyncio.wait_for(_process_post(context, post), timeout=45)
     except Exception as e:
         print(f"  [POST ERR] {e}")
         return None
