@@ -1,9 +1,5 @@
 #EXTM3U
-#EXTINF:-1 tvg-id="wrestling_1" tvg-logo="https://watchwrestling.ae/wp-content/uploads/2027/01/AEW-Dynamite-New-Years-Smash-2027-320x180.webp" group-title="Wrestling Live",Permalink to AEW Dynamite New Years Smash 2027 1/1/27 – 1st January 2027
-#EXTVLCOPT:http-referrer=https://www.educ4m.com/
+#EXTINF:-1 tvg-id="wrestling_1" tvg-logo="https://watchwrestling.ae/wp-content/uploads/2023/07/WWE-Smackdown-Live-320x180.webp" group-title="Wrestling Live",Permalink to WWE Smackdown 1/1/27 – 1st January 2027
+#EXTVLCOPT:http-referrer=https://vidsports.me/live.php?stream_ch=usantwrk
 #EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36
-https://www.multiupnow.com/dvr1/108086_SD.m3u8
-#EXTINF:-1 tvg-id="wrestling_2" tvg-logo="https://watchwrestling.ae/wp-content/uploads/2023/07/WWE-Smackdown-Live-320x180.webp" group-title="Wrestling Live",Permalink to WWE Smackdown 1/1/27 – 1st January 2027
-#EXTVLCOPT:http-referrer=https://www.educ4m.com/
-#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36
-https://www.multiupnow.com/dvr1/108084_SD.m3u8
+https://vidsports.me/media/live/usantwrk/stream.m3u8
